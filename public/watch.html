@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Live</title>
+<style>body{margin:0;background:#000;color:#aaa;font:14px system-ui}video{width:100vw;height:100vh}p{position:fixed;top:8px;left:12px;margin:0}</style>
+</head>
+<body>
+<video id="v" controls autoplay muted playsinline></video><p id="msg"></p>
+<script src="https://cdn.jsdelivr.net/npm/hls.js@1"></script>
+<script>
+const v = document.getElementById("v"), msg = document.getElementById("msg");
+const url = `/live/${encodeURIComponent(new URLSearchParams(location.search).get("c") || "")}/index.m3u8`;
+let hls;
+function load() {
+  hls?.destroy();
+  if (window.Hls?.isSupported()) {
+    hls = new Hls();
+    hls.on(Hls.Events.ERROR, (_, d) => { if (d.fatal) { msg.textContent = "Stream is offline, retrying…"; setTimeout(load, 4000); } });
+    hls.loadSource(url); hls.attachMedia(v);
+  } else { v.src = url; v.onerror = () => { msg.textContent = "Stream is offline, retrying…"; setTimeout(load, 4000); }; }
+}
+v.onplaying = () => (msg.textContent = "");
+load();
+</script>
+</body>
+</html>

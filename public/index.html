@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>HLS Restream</title>
+<style>
+  :root{color-scheme:dark}
+  body{font:15px/1.5 system-ui,sans-serif;background:#0d0f14;color:#e8eaf0;margin:0;padding:24px 16px}
+  main{max-width:760px;margin:auto}
+  h1{font-size:22px;margin:0 0 16px}
+  .card{background:#171a22;border:1px solid #262a36;border-radius:12px;padding:16px;margin-bottom:14px}
+  input[type=text],input[type=password],select{box-sizing:border-box;width:100%;padding:9px 11px;margin:4px 0 10px;border-radius:8px;border:1px solid #333948;background:#0d0f14;color:inherit;font:inherit}
+  button{padding:8px 14px;border:0;border-radius:8px;background:#4f7cff;color:#fff;font:inherit;cursor:pointer}
+  button.alt{background:#2b3040}button.danger{background:#5a2630}
+  label.check{margin-right:16px;display:inline-block;margin-bottom:10px}
+  .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+  .url{display:flex;gap:8px;margin:8px 0;align-items:center}
+  code{flex:1;min-width:0;overflow-wrap:anywhere;background:#0d0f14;border-radius:8px;padding:7px 10px;font-size:13px}
+  .badge{font-size:12px;padding:2px 8px;border-radius:99px;background:#2b3040}
+  .live{background:#c22b3d}.waiting,.connecting{background:#8a6515}
+  .muted{color:#8d93a5;font-size:13px}
+  video{width:100%;border-radius:8px;background:#000;margin-top:10px}
+  [hidden]{display:none!important}
+</style>
+</head>
+<body>
+<main>
+  <h1>HLS Restream</h1>
+
+  <form id="login" class="card">
+    <label>Admin password<input type="password" id="password" required autocomplete="current-password"></label>
+    <button>Sign in</button> <span class="muted" id="loginError"></span>
+  </form>
+
+  <div id="app" hidden>
+    <form id="add" class="card">
+      <label>Channel name<input type="text" id="name" required maxlength="60"></label>
+      <label>Source<select id="type">
+        <option value="pull">Pull from a URL (m3u8, ts, mp4, rtmp, rtsp, srt)</option>
+        <option value="obs">Push from OBS or a phone app (RTMP)</option>
+      </select></label>
+      <div id="pullFields">
+        <label>Source URL<input type="text" id="source" placeholder="https://example.com/stream.m3u8"></label>
+        <label class="check"><input type="checkbox" id="loop"> Loop a video file</label>
+      </div>
+      <label class="check"><input type="checkbox" id="transcode"> Re-encode to H.264/AAC (more CPU)</label>
+      <div class="row"><button>Create channel</button><span class="muted" id="addError"></span></div>
+    </form>
+    <div id="list"></div>
+  </div>
+</main>
+<script src="https://cdn.jsdelivr.net/npm/hls.js@1"></script>
+<script>
+const $ = (id) => document.getElementById(id);
+let password = sessionStorage.getItem("pw") || "";
+const cards = new Map();
+
+async function api(path, method = "GET", body) {
+  const r = await fetch("/api/" + path, { method, headers: { Authorization: "Bearer " + password }, body: body && JSON.stringify(body) });
+  const data = await r.json();
+  if (!r.ok) throw Object.assign(new Error(data.error), { status: r.status });
+  return data;
+}
+
+const el = (tag, props = {}, ...kids) => {
+  const node = Object.assign(document.createElement(tag), props);
+  node.append(...kids);
+  return node;
+};
+
+function urlRow(label, value) {
+  const button = el("button", { className: "alt", type: "button", textContent: "Copy" });
+  button.onclick = async () => { await navigator.clipboard.writeText(value); button.textContent = "Copied"; setTimeout(() => (button.textContent = "Copy"), 1200); };
+  return el("div", {}, el("div", { className: "muted", textContent: label }), el("div", { className: "url" }, el("code", { textContent: value }), button));
+}
+
+function makeCard(c, rtmp) {
+  const hlsUrl = `${location.origin}/live/${c.slug}/index.m3u8`;
+  const badge = el("span", { className: "badge" });
+  const error = el("div", { className: "muted" });
+  const toggle = el("button", { className: "alt", type: "button" });
+  const preview = el("button", { className: "alt", type: "button", textContent: "Preview" });
+  const remove = el("button", { className: "danger", type: "button", textContent: "Delete" });
+  const video = el("video", { controls: true, muted: true, playsInline: true, hidden: true });
+  let player;
+  const close = () => { player?.destroy(); player = null; video.removeAttribute("src"); video.hidden = true; };
+  preview.onclick = () => {
+    if (!video.hidden) return close();
+    video.hidden = false;
+    if (window.Hls?.isSupported()) { player = new Hls(); player.loadSource(hlsUrl); player.attachMedia(video); }
+    else video.src = hlsUrl;
+    video.play().catch(() => {});
+  };
+  remove.onclick = async () => { if (confirm(`Delete ${c.name}?`)) { close(); await api("channels/" + c.id, "DELETE"); refresh(); } };
+
+  const node = el("div", { className: "card" },
+    el("div", { className: "row" }, el("strong", { textContent: c.name }), badge),
+    urlRow("HLS link for viewers", hlsUrl),
+    urlRow("Watch page", `${location.origin}/watch?c=${c.slug}`));
+  if (c.type === "obs") {
+    node.append(rtmp ? urlRow("OBS server", rtmp) : el("div", { className: "muted", textContent: "OBS server address appears once the service has a TCP proxy on port 1935." }),
+      urlRow("OBS stream key (keep private)", c.key));
+  }
+  node.append(error, el("div", { className: "row" }, toggle, preview, remove), video);
+
+  const update = (s) => {
+    badge.textContent = s.state === "waiting" ? "waiting for OBS" : s.state;
+    badge.className = "badge " + s.state;
+    error.textContent = s.error || "";
+    toggle.textContent = s.enabled ? "Stop" : "Start";
+    toggle.onclick = async () => { if (s.enabled) close(); await api(`channels/${c.id}/${s.enabled ? "stop" : "start"}`, "POST"); refresh(); };
+  };
+  return { node, update };
+}
+
+async function refresh() {
+  const { channels, rtmp } = await api("channels");
+  for (const [id, card] of cards) if (!channels.some((c) => c.id === id)) { card.node.remove(); cards.delete(id); }
+  for (const c of channels) {
+    if (!cards.has(c.id)) { const card = makeCard(c, rtmp); cards.set(c.id, card); $("list").append(card.node); }
+    cards.get(c.id).update(c);
+  }
+}
+
+async function signIn() {
+  try {
+    await refresh();
+    sessionStorage.setItem("pw", password);
+    $("login").hidden = true; $("app").hidden = false;
+    setInterval(() => refresh().catch(() => {}), 3000);
+  } catch (e) { $("loginError").textContent = e.message; }
+}
+
+$("login").onsubmit = (e) => { e.preventDefault(); password = $("password").value; signIn(); };
+$("type").onchange = () => ($("pullFields").hidden = $("type").value !== "pull");
+$("add").onsubmit = async (e) => {
+  e.preventDefault();
+  $("addError").textContent = "";
+  try {
+    await api("channels", "POST", { name: $("name").value, type: $("type").value, source: $("source").value, loop: $("loop").checked, transcode: $("transcode").checked });
+    $("add").reset(); $("pullFields").hidden = false;
+    await refresh();
+  } catch (err) { $("addError").textContent = err.message; }
+};
+if (password) signIn();
+</script>
+</body>
+</html>
